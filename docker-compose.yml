@@ -1,0 +1,18 @@
+services:
+  sonos-unified:
+    container_name: sonos-unified
+    build: .
+    restart: unless-stopped
+    # Host networking lets SSDP multicast auto-discover both S1 and S2 speakers
+    # and receive instant UPnP real-time state updates on your home LAN.
+    network_mode: host
+    environment:
+      - PORT=8095
+      - DATA_DIR=/data
+      # Optional fallback if one generation is slow to respond to multicast:
+      # - SONOS_SEED_IPS=192.168.1.40,192.168.1.55
+    volumes:
+      - sonos_unified_data:/data
+
+volumes:
+  sonos_unified_data:

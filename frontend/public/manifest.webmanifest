@@ -1,0 +1,18 @@
+{
+  "name": "Sonos Unified Controller",
+  "short_name": "Sonos S1+S2",
+  "description": "Unified home controller for Sonos S1 and S2 speakers with Spotify",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
