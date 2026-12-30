@@ -190,8 +190,20 @@ def s1_s2_client(tmp_path: Path):
         auto_start_sonos=False,
     )
 
+    ip_to_speaker = {
+        s1_play5.ip_address: s1_play5,
+        s1_connect.ip_address: s1_connect,
+        s2_era.ip_address: s2_era,
+    }
+
     with (
-        patch("app.sonos_manager.soco.discover", return_value={s1_play5, s2_era}),
+        patch.object(
+            mgr,
+            "_ssdp_discover_all_households",
+            return_value={s1_play5.ip_address, s2_era.ip_address},
+        ),
+        patch("app.sonos_manager.SoCo", side_effect=lambda ip: ip_to_speaker[ip]),
+        patch("app.sonos_manager.scan_network", return_value=set()),
         patch(
             "app.sonos_manager.detect_generation_from_xml",
             side_effect=lambda ip, sw: "S1" if ip.endswith(".10") or ip.endswith(".11") else "S2",

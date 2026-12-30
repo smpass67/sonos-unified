@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import select
+import socket
+import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -12,6 +15,7 @@ from urllib.parse import quote
 import httpx
 import soco
 from soco import SoCo
+from soco.discovery import _find_ipv4_addresses, scan_network
 from soco.exceptions import SoCoException, SoCoUPnPException
 from soco.plugins.sharelink import ShareLinkPlugin
 
@@ -245,21 +249,118 @@ class SonosManager:
                 self._state.discovering = False
             self._emit_state()
 
+    def _ssdp_discover_all_households(self, timeout: float = 3.0) -> set[str]:
+        """Send SSDP M-SEARCH and collect ALL responding Sonos IPs across S1 & S2 households.
+
+        Unlike soco.discover(), which exits on the very first reply (missing a second
+        Sonos household on split S1/S2 networks), this listens for the full timeout window.
+        """
+        msearch = (
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            'MAN: "ssdp:discover"\r\n'
+            "MX: 2\r\n"
+            "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n"
+        ).encode("utf-8")
+        mcast_addr = ("239.255.255.250", 1900)
+
+        ips: set[str] = set()
+        sockets: list[socket.socket] = []
+        try:
+            iface_addrs = _find_ipv4_addresses()
+        except Exception:
+            iface_addrs = set()
+
+        for iface in iface_addrs or {"0.0.0.0"}:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack("B", 4))
+                if iface != "0.0.0.0":
+                    sock.setsockopt(
+                        socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface)
+                    )
+                sockets.append(sock)
+            except OSError as exc:
+                logger.debug("SSDP socket failed on %s: %s", iface, exc)
+
+        if not sockets:
+            return ips
+
+        try:
+            for _ in range(3):
+                for sock in list(sockets):
+                    try:
+                        sock.sendto(msearch, mcast_addr)
+                    except OSError:
+                        sockets.remove(sock)
+                        sock.close()
+                time.sleep(0.05)
+
+            deadline = time.monotonic() + timeout
+            while sockets and time.monotonic() < deadline:
+                remaining = max(0.01, min(0.15, deadline - time.monotonic()))
+                ready, _, _ = select.select(sockets, [], [], remaining)
+                for sock in ready:
+                    try:
+                        data, addr = sock.recvfrom(2048)
+                        if b"Sonos" in data or b"RINCON_" in data:
+                            ips.add(addr[0])
+                    except OSError:
+                        continue
+        finally:
+            for sock in sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        return ips
+
     def _discover_sync(self, seed_ips: list[str]) -> None:
         found: dict[str, SoCo] = {}
 
-        # 1. SSDP multicast discovery across ALL households (both S1 and S2 reply)
+        # 1. Multi-household SSDP discovery (collects ALL replying S1 & S2 speakers)
         try:
-            discovered = soco.discover(timeout=5, include_invisible=True) or set()
-            for sp in discovered:
+            ssdp_ips = self._ssdp_discover_all_households(timeout=3.0)
+            for ip in ssdp_ips:
                 try:
-                    found[sp.uid] = sp
+                    sp = SoCo(ip)
+                    if sp.uid:
+                        found[sp.uid] = sp
                 except Exception:
                     continue
         except Exception as exc:
-            logger.warning("SSDP discovery error: %s", exc)
+            logger.warning("Multi-household SSDP discovery error: %s", exc)
 
-        # 2. Manual seed IPs (helpful if multicast is restricted or one generation was slow)
+        # 2. Fallback: SoCo multi-household subnet scan if <2 households found via SSDP
+        # (catches split S1/S2 networks where IGMP snooping drops multicast from one generation)
+        discovered_households = set()
+        for sp in found.values():
+            try:
+                if sp.household_id:
+                    discovered_households.add(sp.household_id)
+            except Exception:
+                continue
+
+        if len(discovered_households) < 2:
+            try:
+                scanned = (
+                    scan_network(
+                        include_invisible=True,
+                        multi_household=True,
+                        scan_timeout=0.4,
+                    )
+                    or set()
+                )
+                for sp in scanned:
+                    try:
+                        found[sp.uid] = sp
+                    except Exception:
+                        continue
+            except Exception as exc:
+                logger.warning("Multi-household network scan error: %s", exc)
+
+        # 3. Manual seed IPs (optional override / cross-VLAN fallback)
         for ip in seed_ips:
             ip = ip.strip()
             if not ip:
@@ -272,7 +373,7 @@ class SonosManager:
             except Exception as exc:
                 logger.warning("Seed speaker IP %s unreachable: %s", ip, exc)
 
-        # 3. Expand each discovered speaker's household via all_zones (catches quiet speakers)
+        # 4. Expand each discovered speaker's household via all_zones (catches quiet speakers)
         expanded: dict[str, SoCo] = dict(found)
         for sp in list(found.values()):
             try:
