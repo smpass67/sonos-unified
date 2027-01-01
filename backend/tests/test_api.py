@@ -14,6 +14,7 @@ from app.sonos_manager import (
     SonosManager,
     compose_play_mode,
     format_seconds_to_hms,
+    normalize_art_url,
     parse_hms_to_seconds,
     parse_play_mode,
 )
@@ -57,7 +58,7 @@ class FakeSpeaker:
         self.queue: list[str] = []
         self.played_uris: list[str] = []
 
-    def get_speaker_info(self, refresh: bool = False):
+    def get_speaker_info(self, refresh: bool = False, timeout=None):
         return {
             "zone_name": self.player_name,
             "model_name": self._model_name,
@@ -124,6 +125,11 @@ def test_helper_parsers():
         == "AQB123"
     )
     assert extract_code_from_input("RAW_CODE_999") == "RAW_CODE_999"
+    assert normalize_art_url("/getaa?s=1&u=abc", "192.168.0.73").startswith("/api/art?url=")
+    assert (
+        normalize_art_url("https://ichef.bbci.co.uk/images/radio2.png", "192.168.0.73")
+        == "https://ichef.bbci.co.uk/images/radio2.png"
+    )
 
 
 @pytest.fixture()

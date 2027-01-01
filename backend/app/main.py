@@ -132,7 +132,7 @@ def create_app(
 
     @app.post("/api/discover", response_model=SystemState)
     async def trigger_discover() -> SystemState:
-        return await sonos.discover()
+        return await sonos.discover(force_subnet_scan=True)
 
     @app.post("/api/refresh", response_model=SystemState)
     async def trigger_refresh() -> SystemState:

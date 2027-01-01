@@ -86,11 +86,13 @@ def normalize_art_url(url: Optional[str], speaker_ip: str) -> Optional[str]:
         return None
     if url.startswith("/"):
         full_url = f"http://{speaker_ip}:1400{url}"
-    elif url.startswith("http://") or url.startswith("https://"):
-        full_url = url
-    else:
-        return None
-    return f"/api/art?url={quote(full_url, safe='')}"
+        return f"/api/art?url={quote(full_url, safe='')}"
+    if url.startswith("http://"):
+        return f"/api/art?url={quote(url, safe='')}"
+    if url.startswith("https://"):
+        # Load external HTTPS artwork (Spotify, BBC, TuneIn, etc.) directly in the browser
+        return url
+    return None
 
 
 def parse_play_mode(play_mode: str) -> tuple[bool, str]:
@@ -230,7 +232,7 @@ class SonosManager:
                 except Exception as exc:
                     logger.warning("Periodic Sonos refresh error: %s", exc)
 
-    async def discover(self) -> SystemState:
+    async def discover(self, force_subnet_scan: bool = False) -> SystemState:
         with self._lock:
             if self._discovering:
                 return self._state.model_copy(deep=True)
@@ -238,8 +240,10 @@ class SonosManager:
             self._state.discovering = True
 
         try:
+            # Tear down subscriptions BEFORE discovery so SoCo's ZoneGroupState never serves stale cached topology
+            await asyncio.to_thread(self._teardown_subscriptions)
             seed_ips = self._config_store.get().seed_ips
-            await asyncio.to_thread(self._discover_sync, seed_ips)
+            await asyncio.to_thread(self._discover_sync, seed_ips, force_subnet_scan)
             state = await self.refresh_state()
             await asyncio.to_thread(self._setup_subscriptions)
             return state
@@ -316,7 +320,7 @@ class SonosManager:
 
         return ips
 
-    def _discover_sync(self, seed_ips: list[str]) -> None:
+    def _discover_sync(self, seed_ips: list[str], force_subnet_scan: bool = False) -> None:
         found: dict[str, SoCo] = {}
 
         # 1. Multi-household SSDP discovery (collects ALL replying S1 & S2 speakers)
@@ -327,13 +331,13 @@ class SonosManager:
                     sp = SoCo(ip)
                     if sp.uid:
                         found[sp.uid] = sp
-                except Exception:
-                    continue
+                except Exception as exc:
+                    logger.warning("SSDP speaker %s failed init: %s", ip, exc)
         except Exception as exc:
             logger.warning("Multi-household SSDP discovery error: %s", exc)
 
-        # 2. Fallback: SoCo multi-household subnet scan if <2 households found via SSDP
-        # (catches split S1/S2 networks where IGMP snooping drops multicast from one generation)
+        # 2. Multi-household subnet scan on manual Rescan or when <2 households found via SSDP
+        # (catches multicast-shy speakers, newly powered-on speakers, or 3+ households)
         discovered_households = set()
         for sp in found.values():
             try:
@@ -342,13 +346,13 @@ class SonosManager:
             except Exception:
                 continue
 
-        if len(discovered_households) < 2:
+        if force_subnet_scan or len(discovered_households) < 2:
             try:
                 scanned = (
                     scan_network(
                         include_invisible=True,
                         multi_household=True,
-                        scan_timeout=0.4,
+                        scan_timeout=0.5,
                     )
                     or set()
                 )
@@ -373,7 +377,20 @@ class SonosManager:
             except Exception as exc:
                 logger.warning("Seed speaker IP %s unreachable: %s", ip, exc)
 
-        # 4. Expand each discovered speaker's household via all_zones (catches quiet speakers)
+        # 4. Clear SoCo's ZoneGroupState cache on every household before expanding all_zones
+        cleared_households: set[str] = set()
+        for sp in list(found.values()):
+            try:
+                hh = sp.household_id or sp.ip_address
+                if hh not in cleared_households:
+                    cleared_households.add(hh)
+                    zgs = getattr(sp, "zone_group_state", None)
+                    if zgs is not None:
+                        zgs.clear_cache()
+            except Exception:
+                continue
+
+        # 5. Expand each discovered speaker's household via fresh all_zones
         expanded: dict[str, SoCo] = dict(found)
         for sp in list(found.values()):
             try:
@@ -383,16 +400,22 @@ class SonosManager:
                     except Exception:
                         continue
             except Exception as exc:
-                logger.debug("all_zones expansion failed for %s: %s", sp.ip_address, exc)
+                logger.warning("all_zones expansion failed for %s: %s", sp.ip_address, exc)
 
-        # 4. Keep visible speakers & gather static metadata (S1 vs S2, model, line-in)
+        # 6. Keep visible speakers & gather static metadata (S1 vs S2, model, line-in)
         visible: dict[str, SoCo] = {}
         new_meta: dict[str, dict[str, Any]] = {}
         for uid, sp in expanded.items():
             try:
                 if not sp.is_visible:
+                    logger.info(
+                        "Skipping invisible/bonded Sonos device %s (%s)", uid, sp.ip_address
+                    )
                     continue
-                info = sp.get_speaker_info(refresh=True)
+                info = sp.get_speaker_info(refresh=True, timeout=3.0)
+                if not info:
+                    logger.warning("Empty speaker_info for %s (%s)", uid, sp.ip_address)
+                    continue
                 model_name = info.get("model_name", "") or ""
                 sw_ver = info.get("software_version", "") or ""
                 zone_name = info.get("zone_name", "") or sp.player_name or sp.ip_address
@@ -413,7 +436,7 @@ class SonosManager:
                     "has_tv_input": has_tv_input,
                 }
             except Exception as exc:
-                logger.debug("Failed reading metadata for %s (%s): %s", uid, sp.ip_address, exc)
+                logger.warning("Failed reading metadata for %s (%s): %s", uid, sp.ip_address, exc)
 
         with self._lock:
             self._speakers = visible
@@ -442,14 +465,11 @@ class SonosManager:
             return
 
         subs: list[Any] = []
-        seen_households: set[str] = set()
+        # Note: Do NOT subscribe to zoneGroupTopology via default soco.events — SoCo 0.30.x
+        # freezes ZoneGroupState.poll() when a ZGT subscription exists without events_asyncio.
+        # Leaving ZGT unsubscribed lets SoCo refresh topology cleanly every 5s.
         for sp in speakers:
             try:
-                meta = self._static_meta.get(sp.uid, {})
-                hh = meta.get("household_id", "")
-                if hh and hh not in seen_households:
-                    seen_households.add(hh)
-                    subs.append(sp.zoneGroupTopology.subscribe(auto_renew=True))
                 subs.append(sp.avTransport.subscribe(auto_renew=True))
                 subs.append(sp.renderingControl.subscribe(auto_renew=True))
             except Exception as exc:
